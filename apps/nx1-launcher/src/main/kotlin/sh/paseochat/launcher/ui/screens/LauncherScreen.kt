@@ -93,20 +93,19 @@ import sh.paseochat.launcher.daemon.ConnectionManager
 import sh.paseochat.launcher.daemon.models.ConnectionState
 import sh.paseochat.launcher.daemon.models.DaemonJson
 import sh.paseochat.launcher.model.AgentMode
-import sh.paseochat.launcher.model.AgentSession
 import sh.paseochat.launcher.model.AgentState
 import sh.paseochat.launcher.model.ConnectionProfile
 import sh.paseochat.launcher.model.ConnectionType
-import sh.paseochat.launcher.model.CreateAgentResult
-import sh.paseochat.launcher.model.SessionShortcut
 import sh.paseochat.launcher.model.SidebarSide
+import sh.paseochat.launcher.model.WorkspaceCard
+import sh.paseochat.launcher.model.buildWorkspaceCards
 import sh.paseochat.launcher.model.parseOfferFromUrl
 import sh.paseochat.launcher.service.PaseoConnectionService
-import sh.paseochat.launcher.ui.components.AgentCard
 import sh.paseochat.launcher.ui.components.AppsCard
 import sh.paseochat.launcher.ui.components.ConnectionCard
-import sh.paseochat.launcher.ui.components.HomeCard
+import sh.paseochat.launcher.ui.components.NoWorkspacesCard
 import sh.paseochat.launcher.ui.components.SettingsCard
+import sh.paseochat.launcher.ui.components.WorkspaceSessionCard
 import sh.paseochat.launcher.ui.theme.PaseoTheme
 import sh.paseochat.launcher.voice.rememberVoiceController
 
@@ -117,10 +116,9 @@ private const val Z_PER_RANK = 0.20f
 
 private const val SWIPE_SENSITIVITY = 1.6f
 
-private const val HOME_LISTENING_ID = "__home_wizard__"
 private sealed class DeckPage(val key: String) {
-    data object Home : DeckPage("__home__")
-    data class Agent(val session: AgentSession) : DeckPage(session.id)
+    data object NoWorkspaces : DeckPage("__no_workspaces__")
+    data class Workspace(val card: WorkspaceCard) : DeckPage(card.workspace.id)
     data object Apps : DeckPage("__apps__")
     data object Settings : DeckPage("__settings__")
     data class Connection(val profile: ConnectionProfile) : DeckPage("conn_${profile.id}")
@@ -191,7 +189,6 @@ private fun LauncherScreenContent(
 
     val prefs = remember { context.getSharedPreferences("daemon", Context.MODE_PRIVATE) }
     var profiles by remember { mutableStateOf(loadProfiles(prefs)) }
-    var sessionShortcuts by remember { mutableStateOf(loadShortcuts(prefs)) }
     var hideStatusBar by remember { mutableStateOf(prefs.getBoolean("hide_status_bar", false)) }
     var keepAlive by remember { mutableStateOf(prefs.getBoolean("keep_alive_in_background", true)) }
     var keepAlivePrompted by remember { mutableStateOf(prefs.getBoolean("keep_alive_prompted", false)) }
@@ -335,9 +332,17 @@ private fun LauncherScreenContent(
         }
     }
 
-    val pages = remember(sessions, profiles) {
-        listOf(DeckPage.Home) +
-            sessions.map { DeckPage.Agent(it) } +
+    val workspacesByProfile by connectionManager.workspaces.collectAsState()
+
+    // The deck shows one card per PINNED workspace, fronted by its lead
+    // agent. Agents themselves create sessions (orchestration); the launcher
+    // is a monitoring/control surface, not a creation surface.
+    val workspaceCards = remember(sessions, workspacesByProfile) {
+        buildWorkspaceCards(sessions, workspacesByProfile)
+    }
+
+    val pages = remember(workspaceCards, profiles) {
+        (if (workspaceCards.isEmpty()) listOf(DeckPage.NoWorkspaces) else workspaceCards.map { DeckPage.Workspace(it) }) +
             listOf(DeckPage.Apps, DeckPage.Settings) +
             profiles.map { DeckPage.Connection(it) }
     }
@@ -374,39 +379,21 @@ private fun LauncherScreenContent(
         focusedKey = pages.getOrNull(currentPage)?.key
     }
 
-    val workspacesByProfile by connectionManager.workspaces.collectAsState()
-    val providerModelsByProfile by connectionManager.providerModels.collectAsState()
     val serverIds by connectionManager.serverIds.collectAsState()
-    val lastCreatedAgentId by connectionManager.lastCreatedAgentId.collectAsState()
-    val wizardError by connectionManager.wizardError.collectAsState()
-
-    var homeResetSignal by remember { mutableIntStateOf(0) }
-    var homeWizardVisible by remember { mutableStateOf(false) }
-    var createdAgentSignal by remember { mutableIntStateOf(0) }
-    var createdAgentInfo by remember { mutableStateOf<Pair<String, String>?>(null) }
-
-    LaunchedEffect(currentPage) {
-        val homeVisible = currentPage == 0 && pages.firstOrNull() is DeckPage.Home
-        if (homeVisible && !homeWizardVisible) {
-            connectionManager.refreshWizardData()
-        }
-        homeWizardVisible = homeVisible
-    }
-
-    LaunchedEffect(lastCreatedAgentId) {
-        val id = lastCreatedAgentId ?: return@LaunchedEffect
-        connectionManager.consumeLastCreatedAgentId()
-    }
 
     // Notification navigation is a one-shot event (review finding F-13): it
     // fires once and is consumed, so later agent updates never yank the deck
-    // away from wherever the user navigated.
+    // away from wherever the user navigated. It targets the workspace card
+    // containing the notified agent.
     LaunchedEffect(attentionAgentId) {
         val id = attentionAgentId ?: return@LaunchedEffect
         val idx = withTimeoutOrNull(5_000) {
-            snapshotFlow { pages.indexOfFirst { it is DeckPage.Agent && it.session.id == id } }
-                .filter { it >= 0 }
-                .first()
+            snapshotFlow {
+                pages.indexOfFirst { page ->
+                    page is DeckPage.Workspace &&
+                        (page.card.lead?.id == id || page.card.workspace.id == id)
+                }
+            }.filter { it >= 0 }.first()
         }
         if (idx != null && idx != offset.value.roundToInt()) {
             offset.animateTo(idx.toFloat(), spring(dampingRatio = Spring.DampingRatioLowBouncy))
@@ -567,58 +554,56 @@ private fun LauncherScreenContent(
                                 },
                         ) {
                         if (abs(currentPage - pageIndex) <= 3) when (page) {
-                            is DeckPage.Agent -> {
-                                val session = page.session
-                                AgentCard(
-                                    session,
-                                    serverName = session.serverName,
-                                    listening = listeningId == session.id,
-                                    partialText = if (listeningId == session.id) voice.partialText else "",
-                                    pendingTranscript = if (pendingSessionId == session.id) pendingTranscript else null,
+                            is DeckPage.Workspace -> {
+                                val card = page.card
+                                val session = card.lead
+                                WorkspaceSessionCard(
+                                    card = card,
+                                    serverName = session?.serverName ?: serverNames[card.connectionId].orEmpty(),
+                                    listening = session != null && listeningId == session.id,
+                                    partialText = if (session != null && listeningId == session.id) voice.partialText else "",
+                                    pendingTranscript = if (session != null && pendingSessionId == session.id) pendingTranscript else null,
                                     onMicDown = {
+                                        val s = session ?: return@WorkspaceSessionCard
                                         if (!voice.isListening) {
                                             if (hasMicPermission) {
-                                                startListening(session.id)
+                                                startListening(s.id)
                                             } else {
-                                                pendingListenId = session.id
+                                                pendingListenId = s.id
                                                 permLauncher.launch(Manifest.permission.RECORD_AUDIO)
                                             }
                                         }
                                     },
                                     onMicUp = {
-                                        if (listeningId == session.id) voice.stop()
+                                        if (session != null && listeningId == session.id) voice.stop()
                                     },
                                     onCycleMode = {
-                                        val newModeId = if (session.mode == AgentMode.Plan) session.buildModeId else session.planModeId
-                                        connectionManager.setAgentMode(session.id, newModeId)
+                                        val s = session ?: return@WorkspaceSessionCard
+                                        val newModeId = if (s.mode == AgentMode.Plan) s.buildModeId else s.planModeId
+                                        connectionManager.setAgentMode(s.id, newModeId)
                                     },
                                     onApprove = { permId ->
-                                        connectionManager.respondToPermission(session.id, permId, allow = true)
-                                    },
-                                    onApproveAlways = { permId ->
-                                        connectionManager.respondToPermission(session.id, permId, allow = true)
-                                        scope.launch {
-                                            snackbarHostState.showSnackbar("Allowed \u2014 future requests still need approval")
-                                        }
+                                        session?.let { connectionManager.respondToPermission(it.id, permId, allow = true) }
                                     },
                                     onDeny = { permId ->
-                                        connectionManager.respondToPermission(session.id, permId, allow = false)
+                                        session?.let { connectionManager.respondToPermission(it.id, permId, allow = false) }
                                     },
                                     onSelectOption = { permId, option ->
-                                        connectionManager.respondToPermissionWithAction(
-                                            session.id, permId,
-                                            selectedActionId = option.id,
-                                            allow = option.allow,
-                                        )
+                                        session?.let {
+                                            connectionManager.respondToPermissionWithAction(
+                                                it.id, permId,
+                                                selectedActionId = option.id,
+                                                allow = option.allow,
+                                            )
+                                        }
                                     },
                                     onAnswerQuestion = { permId, answers ->
-                                        connectionManager.respondToQuestion(session.id, permId, answers)
-                                    },
-                                    onArchive = {
-                                        connectionManager.archiveAgent(session.id)
+                                        session?.let { connectionManager.respondToQuestion(it.id, permId, answers) }
                                     },
                                     onConfirmTranscript = {
-                                        connectionManager.sendAgentMessage(session.id, pendingTranscript ?: "")
+                                        session?.let {
+                                            connectionManager.sendAgentMessage(it.id, pendingTranscript ?: "")
+                                        }
                                         pendingTranscript = null
                                         pendingSessionId = null
                                     },
@@ -627,9 +612,10 @@ private fun LauncherScreenContent(
                                         pendingSessionId = null
                                     },
                                     onOpenInPaseo = {
-                                        if (session.serverId.isNotBlank()) {
+                                        val s = session ?: return@WorkspaceSessionCard
+                                        if (s.serverId.isNotBlank()) {
                                             try {
-                                                val uri = Uri.parse("paseo://h/${session.serverId}/agent/${session.id}")
+                                                val uri = Uri.parse("paseo://h/${s.serverId}/agent/${s.id}")
                                                 context.startActivity(Intent(Intent.ACTION_VIEW, uri))
                                             } catch (e: ActivityNotFoundException) {
                                                 scope.launch {
@@ -643,107 +629,17 @@ private fun LauncherScreenContent(
                                             }
                                         }
                                     },
-                                    modifier = Modifier.fillMaxSize(),
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .let { m ->
+                                            if (session == null) m else m
+                                        },
                                 )
                             }
-                            is DeckPage.Home -> {
-                                HomeCard(
-                                    profiles = profiles,
-                                    connectionStates = connectionStates,
-                                    workspacesByProfile = workspacesByProfile,
-                                    providerModelsByProfile = providerModelsByProfile,
-                                    serverNames = serverNames,
-                                    shortcuts = sessionShortcuts,
-                                    shPaseoInstalled = shPaseoInstalled,
-                                    sidebarSide = sidebarSide,
-                                    resetSignal = homeResetSignal,
-                                    createdAgentSignal = createdAgentSignal,
-                                    onOpenCreatedAgent = {
-                                        createdAgentInfo?.let { (agentId, sid) ->
-                                            if (sid.isNotBlank()) {
-                                                try {
-                                                    val uri = Uri.parse("paseo://h/$sid/agent/$agentId")
-                                                    context.startActivity(Intent(Intent.ACTION_VIEW, uri))
-                                                } catch (e: ActivityNotFoundException) {
-                                                    scope.launch {
-                                                        snackbarHostState.showSnackbar("Paseo app not installed")
-                                                    }
-                                                } catch (e: Throwable) {
-                                                    Log.w("LauncherScreen", "deep link failed", e)
-                                                    scope.launch {
-                                                        snackbarHostState.showSnackbar("Paseo failed to open: ${e.message ?: e.javaClass.simpleName}")
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    },
-                                    listening = listeningId == HOME_LISTENING_ID,
-                                    pendingTranscript = if (pendingSessionId == HOME_LISTENING_ID) pendingTranscript else null,
-                                    wizardError = wizardError,
-                                    onMicDown = {
-                                        if (!voice.isListening) {
-                                            if (hasMicPermission) {
-                                                startListening(HOME_LISTENING_ID)
-                                            } else {
-                                                pendingListenId = HOME_LISTENING_ID
-                                                permLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                                            }
-                                        }
-                                    },
-                                    onMicUp = {
-                                        if (listeningId == HOME_LISTENING_ID) voice.stop()
-                                    },
-                                    onCancelTranscript = {
-                                        pendingTranscript = null
-                                        pendingSessionId = null
-                                    },
-                                    onClearError = { connectionManager.clearWizardError() },
-                                    onWizardReset = { createdAgentSignal = 0 },
-                                    onCreateAgent = { pid, wid, cwd, prov, mid, prompt ->
-                                        scope.launch {
-                                            val result = connectionManager.createAgent(
-                                                profileId = pid,
-                                                workspaceId = wid,
-                                                cwd = cwd,
-                                                provider = prov,
-                                                modelId = mid,
-                                                initialPrompt = prompt,
-                                            )
-                                            if (result is CreateAgentResult.Success) {
-                                                pendingTranscript = null
-                                                pendingSessionId = null
-                                                createdAgentInfo = result.agentId to (serverIds[pid] ?: "")
-                                                createdAgentSignal++
-                                                val serverLabel = serverNames[pid]?.ifBlank { null }
-                                                    ?: profiles.firstOrNull { it.id == pid }?.label?.ifBlank { null }
-                                                    ?: pid
-                                                val wsLabel = workspacesByProfile[pid]
-                                                    ?.firstOrNull { it.id == wid }?.label ?: wid
-                                                val modLabel = providerModelsByProfile[pid]
-                                                    ?.firstOrNull { it.provider == prov && it.modelId == mid }?.label
-                                                    ?: "$prov/${mid ?: ""}"
-                                                val shortcut = SessionShortcut(
-                                                    profileId = pid,
-                                                    workspaceId = wid,
-                                                    cwd = cwd,
-                                                    provider = prov,
-                                                    modelId = mid,
-                                                    serverLabel = serverLabel,
-                                                    workspaceLabel = wsLabel,
-                                                    modelLabel = modLabel,
-                                                )
-                                                val updated = listOf(shortcut) + sessionShortcuts.filterNot {
-                                                    it.profileId == pid &&
-                                                        it.workspaceId == wid &&
-                                                        it.provider == prov &&
-                                                        it.modelId == mid
-                                                }.take(2)
-                                                sessionShortcuts = updated
-                                                saveShortcuts(prefs, updated)
-                                            }
-                                        }
-                                    },
+                            is DeckPage.NoWorkspaces -> {
+                                NoWorkspacesCard(
                                     onLaunchPaseo = launchPaseo,
+                                    shPaseoInstalled = shPaseoInstalled,
                                     modifier = Modifier.fillMaxSize(),
                                 )
                             }
@@ -766,9 +662,14 @@ private fun LauncherScreenContent(
                                         )
                                         profiles = profiles + newProfile
                                         saveProfiles(prefs, profiles)
-                                        val newIdx = (sessions.size + 2 + profiles.size - 1).coerceAtLeast(0)
+                                        val newKey = "conn_${newProfile.id}"
                                         scope.launch {
-                                            offset.animateTo(newIdx.toFloat(), spring(dampingRatio = Spring.DampingRatioLowBouncy))
+                                            snapshotFlow { pages.indexOfFirst { it.key == newKey } }
+                                                .filter { it >= 0 }
+                                                .first()
+                                                .let { idx ->
+                                                    offset.animateTo(idx.toFloat(), spring(dampingRatio = Spring.DampingRatioLowBouncy))
+                                                }
                                         }
                                     },
                                     modifier = Modifier.fillMaxSize(),
@@ -858,20 +759,6 @@ private fun saveProfiles(prefs: SharedPreferences, profiles: List<ConnectionProf
     prefs.edit().putString("connection_profiles", json).apply()
 }
 
-private fun loadShortcuts(prefs: SharedPreferences): List<SessionShortcut> {
-    val json = prefs.getString("session_shortcuts", null) ?: return emptyList()
-    return try {
-        DaemonJson.decodeFromString(ListSerializer(SessionShortcut.serializer()), json)
-    } catch (e: Exception) {
-        emptyList()
-    }
-}
-
-private fun saveShortcuts(prefs: SharedPreferences, shortcuts: List<SessionShortcut>) {
-    val json = DaemonJson.encodeToString(ListSerializer(SessionShortcut.serializer()), shortcuts)
-    prefs.edit().putString("session_shortcuts", json).apply()
-}
-
 @Composable
 private fun StatusRail(
     pages: List<DeckPage>,
@@ -887,22 +774,12 @@ private fun StatusRail(
         modifier = modifier,
         verticalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterVertically),
     ) {
-        SidebarIcon(
-            icon = Icons.Outlined.Home,
-            focused = currentIndex == 0,
-            tint = cs.onSurfaceVariant,
-            onTap = { onTap(0) },
-        )
-
         pages.forEachIndexed { idx, page ->
-            if (page is DeckPage.Agent) {
-                val s = page.session
-                if (s.state == AgentState.AwaitingInput || s.state == AgentState.Error) {
-                    AttentionDot(
-                        focused = currentIndex == idx,
-                        onTap = { onTap(idx) },
-                    )
-                }
+            if (page is DeckPage.Workspace && page.card.attention) {
+                AttentionDot(
+                    focused = currentIndex == idx,
+                    onTap = { onTap(idx) },
+                )
             }
         }
 

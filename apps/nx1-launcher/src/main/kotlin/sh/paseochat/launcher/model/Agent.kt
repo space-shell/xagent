@@ -46,4 +46,9 @@ data class AgentSession(
     val serverName: String = "",
     val serverId: String = "",
     val cwd: String = "",
+    val workspaceId: String? = null,
+    /** `paseo.parent-agent-id` label — null for root agents. */
+    val parentAgentId: String? = null,
+    /** ISO 8601 creation timestamp; empty when the daemon omits it. */
+    val createdAt: String = "",
 )

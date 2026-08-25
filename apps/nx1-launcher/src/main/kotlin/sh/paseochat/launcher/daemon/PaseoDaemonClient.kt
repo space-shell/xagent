@@ -39,12 +39,10 @@ import sh.paseochat.launcher.daemon.models.PingEnvelope
 import sh.paseochat.launcher.model.AgentMode
 import sh.paseochat.launcher.model.AgentSession
 import sh.paseochat.launcher.model.AgentState
-import sh.paseochat.launcher.model.CreateAgentResult
 import sh.paseochat.launcher.model.PendingPermission
 import sh.paseochat.launcher.model.PendingQuestion
 import sh.paseochat.launcher.model.QuestionChoice
 import sh.paseochat.launcher.model.PermOption
-import sh.paseochat.launcher.model.ProviderModelOption
 import sh.paseochat.launcher.model.WorkspaceOption
 import java.util.UUID
 
@@ -54,9 +52,6 @@ private const val MAX_RECONNECT_MS = 30_000L
 private const val MAX_RECONNECT_ATTEMPTS = 10
 private const val HANDSHAKE_RETRY_MS = 1_000L
 private const val MAX_HANDSHAKE_RETRIES = 20
-
-private const val CREATE_AGENT_TIMEOUT_MS = 60_000L
-private const val ARCHIVE_AGENT_TIMEOUT_MS = 10_000L
 
 data class RelayConfig(
     val serverId: String,
@@ -83,13 +78,6 @@ class PaseoDaemonClient(
 
     private val _workspaces = MutableStateFlow<List<WorkspaceOption>>(emptyList())
     val workspaces: StateFlow<List<WorkspaceOption>> = _workspaces.asStateFlow()
-
-    private val _providerModels = MutableStateFlow<List<ProviderModelOption>>(emptyList())
-    val providerModels: StateFlow<List<ProviderModelOption>> = _providerModels.asStateFlow()
-
-    private val pendingCreateRequests = mutableMapOf<String, kotlinx.coroutines.CompletableDeferred<CreateAgentResult>>()
-
-    private val pendingArchiveRequests = mutableMapOf<String, Pair<String, kotlinx.coroutines.CompletableDeferred<Boolean>>>()
 
     private val timelineSummaries = mutableMapOf<String, String>()
 
@@ -168,10 +156,6 @@ class PaseoDaemonClient(
         reconnectJob?.cancel()
         webSocket?.close(1000, "client disconnect")
         webSocket = null
-        synchronized(pendingArchiveRequests) {
-            pendingArchiveRequests.values.forEach { it.second.complete(false) }
-            pendingArchiveRequests.clear()
-        }
         timelineSummaries.clear()
         timelineText.clear()
         _serverName.value = ""
@@ -257,38 +241,15 @@ class PaseoDaemonClient(
         sendOrEncrypt(json)
     }
 
-    suspend fun archiveAgent(agentId: String): Boolean {
-        val requestId = UUID.randomUUID().toString()
-        val deferred = kotlinx.coroutines.CompletableDeferred<Boolean>()
-        synchronized(pendingArchiveRequests) { pendingArchiveRequests[agentId] = requestId to deferred }
-
-        val msg = buildJsonObject {
-            put("type", "session")
-            putJsonObject("message") {
-                put("type", "archive_agent_request")
-                put("agentId", agentId)
-                put("requestId", requestId)
-            }
-        }
-        val json = DaemonJson.encodeToString(JsonObject.serializer(), msg)
-        Log.d(TAG, "archiveAgent agentId=$agentId")
-        if (!sendOrEncrypt(json)) {
-            synchronized(pendingArchiveRequests) { pendingArchiveRequests.remove(agentId) }
-            return false
-        }
-
-        return withTimeoutOrNull(ARCHIVE_AGENT_TIMEOUT_MS) { deferred.await() }
-            ?: false.also {
-                synchronized(pendingArchiveRequests) { pendingArchiveRequests.remove(agentId) }
-            }
-    }
-
     fun fetchWorkspaces() {
         val msg = buildJsonObject {
             put("type", "session")
             putJsonObject("message") {
                 put("type", "fetch_workspaces_request")
                 put("requestId", UUID.randomUUID().toString())
+                putJsonObject("subscribe") {
+                    put("subscriptionId", UUID.randomUUID().toString())
+                }
                 putJsonArray("sort") {
                     addJsonObject {
                         put("key", "activity_at")
@@ -303,56 +264,6 @@ class PaseoDaemonClient(
         val json = DaemonJson.encodeToString(JsonObject.serializer(), msg)
         Log.d(TAG, "fetchWorkspaces() $json")
         sendOrEncrypt(json)
-    }
-
-    fun fetchProviderModels() {
-        val msg = buildJsonObject {
-            put("type", "session")
-            putJsonObject("message") {
-                put("type", "get_providers_snapshot_request")
-                put("requestId", UUID.randomUUID().toString())
-            }
-        }
-        val json = DaemonJson.encodeToString(JsonObject.serializer(), msg)
-        Log.d(TAG, "fetchProviderModels() $json")
-        sendOrEncrypt(json)
-    }
-
-    suspend fun createAgent(
-        workspaceId: String,
-        cwd: String,
-        provider: String,
-        modelId: String?,
-        initialPrompt: String,
-        modeId: String = "plan",
-    ): CreateAgentResult {
-        val requestId = UUID.randomUUID().toString()
-        val deferred = kotlinx.coroutines.CompletableDeferred<CreateAgentResult>()
-        synchronized(pendingCreateRequests) { pendingCreateRequests[requestId] = deferred }
-
-        val msg = buildJsonObject {
-            put("type", "session")
-            putJsonObject("message") {
-                put("type", "create_agent_request")
-                put("requestId", requestId)
-                put("workspaceId", workspaceId)
-                put("initialPrompt", initialPrompt)
-                putJsonObject("config") {
-                    put("provider", provider)
-                    put("cwd", cwd)
-                    if (!modelId.isNullOrBlank()) put("model", modelId)
-                    put("modeId", modeId)
-                }
-            }
-        }
-        val json = DaemonJson.encodeToString(JsonObject.serializer(), msg)
-        Log.d(TAG, "createAgent() $json")
-        sendOrEncrypt(json)
-
-        return withTimeoutOrNull(CREATE_AGENT_TIMEOUT_MS) { deferred.await() }
-            ?: CreateAgentResult.Failure("timeout", "timeout").also {
-                synchronized(pendingCreateRequests) { pendingCreateRequests.remove(requestId) }
-            }
     }
 
     private fun doConnect() {
@@ -523,22 +434,12 @@ class PaseoDaemonClient(
             "agent_permission_request" -> handleAgentPermissionRequest(message)
             "agent_permission_resolved" -> handleAgentPermissionResolved(message)
             "fetch_workspaces_response" -> handleFetchWorkspacesResponse(message)
-            "get_providers_snapshot_response" -> handleProvidersSnapshotResponse(message)
+            "workspace_update" -> handleWorkspaceUpdate(message)
             "rpc_error" -> {
                 val payload = message["payload"]?.jsonObject
                 val error = payload?.get("error")?.jsonPrimitive?.contentOrNull
                 val requestId = payload?.get("requestId")?.jsonPrimitive?.contentOrNull
                 Log.w(TAG, "rpc_error: $error requestId=$requestId payload=$payload")
-                if (requestId != null) {
-                    synchronized(pendingCreateRequests) { pendingCreateRequests.remove(requestId) }
-                        ?.complete(CreateAgentResult.Failure(error ?: "rpc_error", error))
-                    synchronized(pendingArchiveRequests) {
-                        pendingArchiveRequests.entries.firstOrNull { it.value.first == requestId }
-                    }?.let { entry ->
-                        pendingArchiveRequests.remove(entry.key)
-                        entry.value.second.complete(false)
-                    }
-                }
             }
             "send_agent_message_response" -> {
                 val payload = message["payload"]?.jsonObject
@@ -633,28 +534,6 @@ class PaseoDaemonClient(
                     sessionReady = true
                     sendFetchAgents()
                     fetchWorkspaces()
-                    fetchProviderModels()
-                }
-            }
-            "agent_created" -> {
-                val requestId = payload["requestId"]?.jsonPrimitive?.contentOrNull
-                val agentId = payload["agentId"]?.jsonPrimitive?.contentOrNull
-                    ?: payload["agent"]?.jsonObject?.get("id")?.jsonPrimitive?.contentOrNull
-                Log.d(TAG, "agent_created requestId=$requestId agentId=$agentId")
-                if (requestId != null && agentId != null) {
-                    synchronized(pendingCreateRequests) { pendingCreateRequests.remove(requestId) }
-                        ?.complete(CreateAgentResult.Success(agentId))
-                }
-            }
-            "agent_create_failed" -> {
-                val requestId = payload["requestId"]?.jsonPrimitive?.contentOrNull
-                val error = payload["error"]?.jsonPrimitive?.contentOrNull
-                    ?: payload["message"]?.jsonPrimitive?.contentOrNull
-                    ?: "agent_create_failed"
-                Log.w(TAG, "agent_create_failed requestId=$requestId error=$error")
-                if (requestId != null) {
-                    synchronized(pendingCreateRequests) { pendingCreateRequests.remove(requestId) }
-                        ?.complete(CreateAgentResult.Failure(error))
                 }
             }
         }
@@ -663,45 +542,42 @@ class PaseoDaemonClient(
     private fun handleFetchWorkspacesResponse(message: JsonObject) {
         val payload = message["payload"]?.jsonObject ?: return
         val entries = payload["entries"]?.jsonArray ?: emptyList()
-        val list = entries.mapNotNull { el ->
-            val obj = el.jsonObject
-            val id = obj["id"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
-            val projectId = obj["projectId"]?.jsonPrimitive?.contentOrNull ?: ""
-            val projectDisplayName = obj["projectDisplayName"]?.jsonPrimitive?.contentOrNull
-            val name = obj["name"]?.jsonPrimitive?.contentOrNull
-            val title = obj["title"]?.jsonPrimitive?.contentOrNull
-            val rootPath = obj["projectRootPath"]?.jsonPrimitive?.contentOrNull
-                ?: obj["workspaceDirectory"]?.jsonPrimitive?.contentOrNull
-                ?: ""
-            val label = projectDisplayName ?: title ?: name ?: id
-            WorkspaceOption(id, projectId, label, rootPath)
-        }
-        Log.d(TAG, "fetch_workspaces_response: ${list.size} entries")
+        val list = entries.mapNotNull { el -> parseWorkspace(el.jsonObject) }
+        Log.d(TAG, "fetch_workspaces_response: ${list.size} entries (${list.count { it.pinnedAt != null }} pinned)")
         _workspaces.value = list
     }
 
-    private fun handleProvidersSnapshotResponse(message: JsonObject) {
+    private fun handleWorkspaceUpdate(message: JsonObject) {
         val payload = message["payload"]?.jsonObject ?: return
-        val entries = payload["entries"]?.jsonArray ?: emptyList()
-        val list = mutableListOf<ProviderModelOption>()
-        for (entry in entries) {
-            val obj = entry.jsonObject
-            val provider = obj["provider"]?.jsonPrimitive?.contentOrNull ?: continue
-            val enabled = obj["enabled"]?.jsonPrimitive?.booleanOrNull ?: true
-            if (!enabled) continue
-            val models = obj["models"]?.jsonArray ?: continue
-            for (model in models) {
-                val m = model.jsonObject
-                val modelId = m["id"]?.jsonPrimitive?.contentOrNull ?: continue
-                val isSelectable = m["isSelectable"]?.jsonPrimitive?.booleanOrNull ?: true
-                if (!isSelectable) continue
-                val label = m["label"]?.jsonPrimitive?.contentOrNull ?: modelId
-                val isDefault = m["isDefault"]?.jsonPrimitive?.booleanOrNull ?: false
-                list.add(ProviderModelOption(provider, modelId, label, isDefault))
+        val kind = payload["kind"]?.jsonPrimitive?.contentOrNull ?: return
+        when (kind) {
+            "upsert" -> {
+                val wsObj = payload["workspace"]?.jsonObject ?: return
+                val ws = parseWorkspace(wsObj) ?: return
+                Log.d(TAG, "workspace_update upsert: ${ws.id} pinned=${ws.pinnedAt != null}")
+                _workspaces.value = _workspaces.value
+                    .filterNot { it.id == ws.id } + ws
+            }
+            "remove" -> {
+                val id = payload["id"]?.jsonPrimitive?.contentOrNull ?: return
+                Log.d(TAG, "workspace_update remove: $id")
+                _workspaces.value = _workspaces.value.filterNot { it.id == id }
             }
         }
-        Log.d(TAG, "get_providers_snapshot_response: ${list.size} models")
-        _providerModels.value = list
+    }
+
+    private fun parseWorkspace(obj: JsonObject): WorkspaceOption? {
+        val id = obj["id"]?.jsonPrimitive?.contentOrNull ?: return null
+        val projectId = obj["projectId"]?.jsonPrimitive?.contentOrNull ?: ""
+        val projectDisplayName = obj["projectDisplayName"]?.jsonPrimitive?.contentOrNull
+        val name = obj["name"]?.jsonPrimitive?.contentOrNull
+        val title = obj["title"]?.jsonPrimitive?.contentOrNull
+        val rootPath = obj["projectRootPath"]?.jsonPrimitive?.contentOrNull
+            ?: obj["workspaceDirectory"]?.jsonPrimitive?.contentOrNull
+            ?: ""
+        val label = projectDisplayName ?: title ?: name ?: id
+        val pinnedAt = obj["pinnedAt"]?.jsonPrimitive?.contentOrNull
+        return WorkspaceOption(id, projectId, label, rootPath, pinnedAt)
     }
 
     private fun handleFetchAgentsResponse(message: JsonObject) {
@@ -759,8 +635,6 @@ class PaseoDaemonClient(
                 timelineSummaries.remove(agentId)
                 timelineText.remove(agentId)
                 _agents.value = _agents.value.filter { it.id != agentId }
-                synchronized(pendingArchiveRequests) { pendingArchiveRequests.remove(agentId) }
-                    ?.second?.complete(true)
             }
         }
     }
@@ -894,6 +768,13 @@ class PaseoDaemonClient(
         val currentModeId = agent["currentModeId"]?.jsonPrimitive?.contentOrNull
         val mode = if (currentModeId != null && currentModeId.contains("plan")) AgentMode.Plan else AgentMode.Build
 
+        val workspaceId = agent["workspaceId"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+        val labels = agent["labels"] as? JsonObject
+        val parentAgentId = labels
+            ?.get("paseo.parent-agent-id")?.jsonPrimitive?.contentOrNull
+            ?.trim()?.takeIf { it.isNotEmpty() }
+        val createdAt = agent["createdAt"]?.jsonPrimitive?.contentOrNull ?: ""
+
         return AgentSession(
             id = id,
             title = title,
@@ -906,6 +787,9 @@ class PaseoDaemonClient(
             buildModeId = buildModeId,
             pendingPermissions = permissions,
             cwd = cwd,
+            workspaceId = workspaceId,
+            parentAgentId = parentAgentId,
+            createdAt = createdAt,
         )
     }
 

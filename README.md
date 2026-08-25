@@ -1,18 +1,18 @@
 # xagent
 
-A Rabbit-r1-inspired Android launcher that orchestrates **Paseo** coding-agent
-sessions running on a host machine. (The app is called **xagent**; **Paseo** is
-the daemon it talks to.)
+A Rabbit-r1-inspired Android launcher that monitors and steers **Paseo**
+coding-agent sessions running on a host machine. (The app is called
+**xagent**; **Paseo** is the daemon it talks to.)
 
-xagent is aimed at **physically small Android devices** — pocket-sized screens
-where a one-handed, scroll-and-speak remote controller is the right shape. The
-device is a thin control surface (voice + touch). The Paseo daemon — which
-actually runs the agents (Claude Code, Codex, OpenCode, Copilot, Pi) — lives on
-your dev box or a server. The device pairs over LAN / Tailscale, or via the
+xagent is a **control surface for pinned workspaces**: a thin, one-handed
+remote for agent activity on physically small Android devices. Session
+creation, archival, and workspace pinning happen in the Paseo app/desktop;
+the launcher reflects and acts. Agents create sessions (orchestration);
+the launcher watches. The device pairs over LAN / Tailscale, or via the
 E2EE Paseo relay (QR pairing).
 
-**North star:** rabbitOS (the interaction shell — Home launcher, push-to-talk,
-scroll/swipe card nav, card-based results). Not the r1 cloud backend.
+**North star:** rabbitOS (the interaction shell — push-to-talk, scroll/swipe
+card nav, card-based state). Not the r1 cloud backend.
 
 ## Status
 
@@ -79,7 +79,7 @@ artifact; every tag matching `v*` publishes a GitHub Release with the APK
 attached.
 
 Previews (no device needed) live in
-`apps/nx1-launcher/.../ui/components/AgentCard.kt` — `@Preview(widthDp = 270,
+`apps/nx1-launcher/.../ui/components/WorkspaceSessionCard.kt` — `@Preview(widthDp = 270,
 heightDp = 584)`.
 
 ## Layout
@@ -87,11 +87,13 @@ heightDp = 584)`.
 ```
 apps/nx1-launcher/      Kotlin + Compose launcher
   src/main/kotlin/sh/paseochat/launcher/
-    ui/components/       AgentCard, ConnectionCard, QrScanner, AppsCard, SettingsCard
-    ui/screens/          LauncherScreen (custom DeckScroller, NestedScrollConnection)
-    daemon/              PaseoDaemonClient, ConnectionManager, E2eeCrypto
+    ui/components/       WorkspaceSessionCard, NoWorkspacesCard, ConnectionCard,
+                         QrScanner, AppsCard, SettingsCard
+    ui/screens/          LauncherScreen (deck, keyed focus, StatusRail)
+    daemon/              PaseoDaemonClient, ConnectionManager, E2eeCrypto,
+                         PermissionCodec
     service/             PaseoConnectionService (foreground service, smart wake lock)
-    model/               Agent, ConnectionProfile, ConnectionOffer
+    model/               Agent, Workspace, WorkspaceCards, ConnectionProfile
     voice/               VoiceController (SpeechRecognizer wrapper)
   src/main/AndroidManifest.xml   CATEGORY_HOME launcher
 docs/                   mvp plan, card-model spec, user-testing protocol

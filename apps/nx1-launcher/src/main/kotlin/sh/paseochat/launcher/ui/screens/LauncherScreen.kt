@@ -55,6 +55,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
@@ -82,7 +83,10 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import kotlin.math.abs
 import kotlin.math.roundToInt
+import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.builtins.ListSerializer
 import java.util.UUID
 import sh.paseochat.launcher.daemon.ConnectionManager
@@ -123,7 +127,10 @@ private sealed class DeckPage(val key: String) {
 }
 
 @Composable
-fun LauncherScreen(attentionAgentId: String? = null) {
+fun LauncherScreen(
+    attentionAgentId: String? = null,
+    onAttentionConsumed: () -> Unit = {},
+) {
     val context = LocalContext.current
     var service by remember { mutableStateOf<PaseoConnectionService?>(null) }
     val serviceConnection = remember {
@@ -147,7 +154,7 @@ fun LauncherScreen(attentionAgentId: String? = null) {
     }
     val svc = service
     if (svc != null) {
-        LauncherScreenContent(svc.connectionManager, attentionAgentId)
+        LauncherScreenContent(svc.connectionManager, attentionAgentId, onAttentionConsumed)
     } else {
         Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface), contentAlignment = Alignment.Center) {
             CircularProgressIndicator()
@@ -156,7 +163,11 @@ fun LauncherScreen(attentionAgentId: String? = null) {
 }
 
 @Composable
-private fun LauncherScreenContent(connectionManager: ConnectionManager, attentionAgentId: String? = null) {
+private fun LauncherScreenContent(
+    connectionManager: ConnectionManager,
+    attentionAgentId: String? = null,
+    onAttentionConsumed: () -> Unit = {},
+) {
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
 
@@ -340,6 +351,29 @@ private fun LauncherScreenContent(connectionManager: ConnectionManager, attentio
         }
     }
 
+    // Focus is tracked by page KEY, not index: the sessions list is dynamic
+    // (agents appear/archive constantly), which shifts the indexes of every
+    // page after them. Anchoring to the key keeps Apps/Settings/Connection
+    // cards stable while the deck churns (review finding F-12).
+    var focusedKey by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(pages) {
+        val key = focusedKey
+        val idx = pages.indexOfFirst { it.key == key }
+        if (idx >= 0) {
+            if (currentPage != idx) offset.snapTo(idx.toFloat())
+        } else if (pages.isNotEmpty()) {
+            // Focused page disappeared — settle on the nearest survivor.
+            val fallback = offset.value.roundToInt().coerceIn(0, pages.lastIndex)
+            offset.snapTo(fallback.toFloat())
+            focusedKey = pages[fallback].key
+        }
+    }
+
+    LaunchedEffect(currentPage) {
+        focusedKey = pages.getOrNull(currentPage)?.key
+    }
+
     val workspacesByProfile by connectionManager.workspaces.collectAsState()
     val providerModelsByProfile by connectionManager.providerModels.collectAsState()
     val serverIds by connectionManager.serverIds.collectAsState()
@@ -364,14 +398,20 @@ private fun LauncherScreenContent(connectionManager: ConnectionManager, attentio
         connectionManager.consumeLastCreatedAgentId()
     }
 
-    LaunchedEffect(attentionAgentId, pages) {
+    // Notification navigation is a one-shot event (review finding F-13): it
+    // fires once and is consumed, so later agent updates never yank the deck
+    // away from wherever the user navigated.
+    LaunchedEffect(attentionAgentId) {
         val id = attentionAgentId ?: return@LaunchedEffect
-        val idx = pages.indexOfFirst { it is DeckPage.Agent && it.session.id == id }
-        if (idx >= 0 && idx != offset.value.roundToInt()) {
-            scope.launch {
-                offset.animateTo(idx.toFloat(), spring(dampingRatio = Spring.DampingRatioLowBouncy))
-            }
+        val idx = withTimeoutOrNull(5_000) {
+            snapshotFlow { pages.indexOfFirst { it is DeckPage.Agent && it.session.id == id } }
+                .filter { it >= 0 }
+                .first()
         }
+        if (idx != null && idx != offset.value.roundToInt()) {
+            offset.animateTo(idx.toFloat(), spring(dampingRatio = Spring.DampingRatioLowBouncy))
+        }
+        onAttentionConsumed()
     }
 
     val shPaseoInstalled = remember {

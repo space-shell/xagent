@@ -22,7 +22,10 @@ class MainActivity : ComponentActivity() {
         attentionAgentId = intent?.getStringExtra(EXTRA_ATTENTION_AGENT_ID)
         setContent {
             PaseoTheme {
-                LauncherScreen(attentionAgentId = attentionAgentId)
+                LauncherScreen(
+                    attentionAgentId = attentionAgentId,
+                    onAttentionConsumed = { attentionAgentId = null },
+                )
             }
         }
     }
